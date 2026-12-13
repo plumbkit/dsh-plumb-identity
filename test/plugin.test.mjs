@@ -644,6 +644,91 @@ test('each agent gets its own connection, declared with its own id and purpose',
   }
 })
 
+test('a declared workspace replaces the launch directory for the connection and its declaration', async () => {
+  process.env.DSH_HOME = fixtureDshHome
+  resetFixture()
+  const ctx = stubCtx()
+  await mountPerAgent(ctx)
+  try {
+    const wrap = ctx.handlers['tools/execute']
+    const result = await wrap({
+      name: 'mcp__plumb__session_start',
+      arguments: { workspace: '/w/launch/.worktrees/wt' },
+      ...conversation('conv-wt', '/w/launch')
+    }, async () => 'shared')
+
+    // The connection is spawned in the workspace the agent DECLARED, not the
+    // directory DSH launched the conversation in.
+    assert.equal(spawned.length, 1)
+    assert.equal(spawned[0].cwd, '/w/launch/.worktrees/wt')
+
+    // The automatic declaration names the declared workspace...
+    const declare = toolCalls.find((call) => call.name === 'session_start' && call.arguments.plumb_agent !== undefined)
+    assert.equal(declare.arguments.workspace, '/w/launch/.worktrees/wt')
+    // ...while the plumb id stays derived from the LAUNCH workspace: declaring a
+    // worktree must not fork the identity, the resume credential or the mail.
+    assert.equal(declare.arguments.session_id, 'dsh-w-launch-conv-wt')
+
+    // The model's own call is forced: the connection is this agent's alone, so
+    // plumb's sticky guard cannot mistake the move for a peer's steal.
+    const own = toolCalls.filter((call) => call.name === 'session_start' && call.arguments.force === true)
+    assert.equal(own.length, 1)
+    assert.equal(own[0].arguments.workspace, '/w/launch/.worktrees/wt')
+    assert.equal(result.isError, false)
+  } finally {
+    await ctx.handlers.dispose?.()
+  }
+})
+
+test('a session_start that names no workspace changes nothing', async () => {
+  process.env.DSH_HOME = fixtureDshHome
+  resetFixture()
+  const ctx = stubCtx()
+  await mountPerAgent(ctx)
+  try {
+    const wrap = ctx.handlers['tools/execute']
+    const conv = conversation('conv-plain', '/w/plain')
+    await wrap({ name: 'mcp__plumb__read_file', arguments: {}, ...conv }, async () => 'shared')
+    await wrap({ name: 'mcp__plumb__session_start', arguments: { detail: 'brief' }, ...conv }, async () => 'shared')
+
+    assert.equal(spawned[0].cwd, '/w/plain')
+    const declare = toolCalls.find((call) => call.name === 'session_start' && call.arguments.plumb_agent !== undefined)
+    assert.equal(declare.arguments.workspace, '/w/plain')
+    assert.equal(declare.arguments.force, undefined, 'the automatic declaration is never forced')
+    assert.equal(toolCalls.filter((call) => call.name === 'session_start' && call.arguments.force === true).length, 0)
+  } finally {
+    await ctx.handlers.dispose?.()
+  }
+})
+
+test("a subagent connects where its conversation declared, not the launch directory", async () => {
+  process.env.DSH_HOME = fixtureDshHome
+  resetFixture()
+  const ctx = stubCtx()
+  await mountPerAgent(ctx)
+  try {
+    const wrap = ctx.handlers['tools/execute']
+    await wrap({
+      name: 'mcp__plumb__session_start',
+      arguments: { workspace: '/w/launch/.worktrees/wt' },
+      ...conversation('conv-parent', '/w/launch')
+    }, async () => 'shared')
+    await wrap({
+      name: 'mcp__plumb__read_file',
+      arguments: {},
+      ...conversation('conv-kid', '/w/launch', { parentSession: 'conv-parent', delegationDepth: 1 })
+    }, async () => 'shared')
+
+    assert.equal(spawned.length, 2)
+    assert.equal(spawned[1].cwd, '/w/launch/.worktrees/wt')
+    const kid = toolCalls.find((call) => call.name === 'session_start' && call.arguments.session_id === 'dsh-w-launch-conv-kid')
+    assert.equal(kid.arguments.workspace, '/w/launch/.worktrees/wt')
+    assert.equal(kid.arguments.purpose, 'dsh-subagent')
+  } finally {
+    await ctx.handlers.dispose?.()
+  }
+})
+
 test('concurrent first calls from one agent open one connection together', async () => {
   process.env.DSH_HOME = fixtureDshHome
   resetFixture()

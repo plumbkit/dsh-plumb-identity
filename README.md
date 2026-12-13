@@ -200,6 +200,16 @@ confused for each other.
   arguments name a linkage of the model's own, so a connection carries exactly
   ONE (below). `false` passes the model's id through verbatim, without the
   connection's resume proof — the e2e red control, and an escape hatch.
+- A `session_start` that names a `workspace` declares where that agent works.
+  The plugin remembers it per agent (in memory), spawns that agent's next
+  `plumb serve` there, and re-declares it on every reconnect instead of
+  `session.header.cwd` — the directory the conversation was LAUNCHED in, which
+  a conversation working in a git worktree never changes. The model's own
+  workspace-naming declaration is forced over that private connection: nothing
+  else shares its pin, so plumb's sticky guard must not mistake the agent's move
+  for a peer's steal (a plumb older than 0.41.1 needs the force). The minted
+  plumb id stays derived from the launch workspace, so a worktree declaration
+  does not fork the identity, the resume credential or the mail.
 - `PLUMB_IDENTITY_DEBUG=1` traces the connection lifecycle to stderr.
 
 ### Reconnects keep the plumb session (resume proof)

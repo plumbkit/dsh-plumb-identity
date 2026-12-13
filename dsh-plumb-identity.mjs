@@ -92,12 +92,23 @@
 //     idempotent and a "retry" could apply them twice.
 //   * The shared connection keeps doing what it is good at: tool discovery
 //     (the model-facing schemas) and resource reads. Only EXECUTION moves.
+//
+// What the connection must ALSO carry is WHERE the agent works. DSH reports the
+// conversation's LAUNCH directory in `session.header.cwd`, and a conversation
+// that moves into a git worktree keeps it. The plugin therefore remembers the
+// workspace an agent declares through its own `session_start` and uses it for
+// the child's cwd and for every later automatic declaration; a workspace-naming
+// `session_start` is forced over that private connection (nothing else shares
+// it) so the declaration lands even on a plumb that still treats the plugin's
+// own automatic declaration as a sticky pin. The minted id stays derived from
+// the launch workspace, so a declaration cannot fork the agent's identity, its
+// resume credential or its mail.
 
 import { homedir } from 'node:os'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /** Stable cordis plugin name (loader diagnostics, HMR swap, patch overrides). */
@@ -632,6 +643,18 @@ export async function apply (ctx, config) {
   let plumbCallsRouted = 0
   let stampsApplied = 0
   let unstampedReported = false
+  // sessionId -> the workspace that agent DECLARED through its own
+  // session_start. `session.header.cwd` is the directory the conversation was
+  // LAUNCHED in, which a conversation working in a git worktree never changes;
+  // the automatic declaration runs before the agent's next call and again on
+  // every idle reconnect, so it kept re-declaring the parent checkout. The
+  // agent's own worktree declaration was then a re-pin away from the pin the
+  // plugin itself had just set, and plumb refused it as a shared-connection
+  // steal (issue #182): the worktree could never register and relative paths
+  // silently landed in the parent checkout. Remember the declaration instead.
+  // In memory only: after a DSH restart the agent re-declares, and that
+  // declaration still lands because the per-agent connection is forceable.
+  const declaredWorkspaces = new Map()
 
   // -- Transport stamp ------------------------------------------------------
   // A config-supplied sdkPath is the override hatch for non-standard installs;
@@ -1101,6 +1124,16 @@ export async function apply (ctx, config) {
 
     const rawName = toolName.slice(prefix.length)
     debug('route', rawName, 'agent=' + agentContext.sessionId)
+
+    // The connection follows the workspace the agent declared, not only the
+    // directory DSH launched it in (declaredWorkspaces says why). The minted id
+    // is untouched: it was derived from the launch workspace, so a worktree
+    // declaration cannot fork the agent's identity, resume credential or mail.
+    const declared = declaredWorkspaceFor(agentContext, exec)
+    if (declared !== '') {
+      ident = { ...ident, workspace: declared }
+      agentContext = { ...agentContext, workspace: declared }
+    }
     let entry
     try {
       entry = await connectionFor(agentContext, ident, classes)
@@ -1127,6 +1160,13 @@ export async function apply (ctx, config) {
     // so proving there would bar every other agent on it and file a credential
     // it can never present.
     let args = exec.arguments ?? {}
+    // The connection is this agent's OWN, so nothing else shares its pin. A
+    // workspace-naming session_start is that agent's deliberate declaration and
+    // must land even against a plumb whose sticky guard predates
+    // pinOwnedBySoleAgent: forcing here can move only this one agent's pin.
+    if (rawName === 'session_start' && absoluteWorkspace(args) !== '') {
+      args = { ...args, force: true }
+    }
     if (rawName === 'session_start' && args.session_id === ident.id) {
       const proof = await resumeProofFor(ident)
       if (Object.keys(proof).length > 0) args = { ...args, ...proof }
@@ -1172,6 +1212,25 @@ export async function apply (ctx, config) {
   }
 
   /**
+   * The workspace this agent has declared for itself, or "" when it has declared
+   * none. A subagent has no declaration of its own: it inherits its
+   * conversation's, which is where plumb seeds it (G9).
+   */
+  function declaredWorkspaceFor (agentContext, exec) {
+    const own = declaredWorkspaces.get(agentContext.sessionId)
+    if (own !== undefined) return own
+    const parent = exec?.agent?.session?.header?.parentSession
+    if (typeof parent === 'string') return declaredWorkspaces.get(parent) ?? ''
+    return ''
+  }
+
+  /** A `workspace` argument worth remembering: an absolute path, else "". */
+  function absoluteWorkspace (args) {
+    const workspace = typeof args?.workspace === 'string' ? args.workspace.trim() : ''
+    return isAbsolute(workspace) ? workspace : ''
+  }
+
+  /**
    * Resolve the caller and its identity, or null when the caller carries no DSH
    * session (the call then passes through untouched, reported once).
    */
@@ -1205,6 +1264,18 @@ export async function apply (ctx, config) {
         ctx.logger?.info?.(`${name}: ${agentContext.sessionId} declared session_id ${String(exec.arguments?.session_id)}; this connection carries ${ident.id} (proven), so the declaration is normalised to it — one linkage per connection, or the reconnect resume is revoked (PLAN-510)`)
       }
       exec.arguments = normalised
+    }
+
+    // A session_start that NAMES a workspace declares where this agent works.
+    // Only an absolute path is a declaration (plumb refuses a relative one), and
+    // only the model's own call records it — the automatic declaration is the
+    // connection's, not the agent's.
+    if (toolName === `${prefix}session_start`) {
+      const declared = absoluteWorkspace(exec.arguments)
+      if (declared !== '') {
+        declaredWorkspaces.set(agentContext.sessionId, declared)
+        debug('remembered declared workspace', agentContext.sessionId, declared)
+      }
     }
 
     return { agentContext, ident }
